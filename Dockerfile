@@ -1,7 +1,8 @@
 FROM python:3.13-slim
 
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    DB_PATH=/app/data/bot.sqlite3
 
 WORKDIR /app
 
@@ -9,12 +10,16 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY rush_bot ./rush_bot
+COPY docker-entrypoint.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Phone numbers and the submission log live here — mount a volume.
-
-ENV DB_PATH=/app/data/bot.sqlite3
+# Phone numbers, owners and recruiters live here. Mount a volume on it, or
+# they are lost whenever the container is replaced.
+VOLUME ["/app/data"]
 
 RUN useradd --create-home --uid 10001 bot && chown -R bot:bot /app
-USER bot
 
+# Starts as root only long enough to make a freshly mounted volume writable
+# (Railway and friends mount them owned by root), then drops to `bot`.
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["python", "-m", "rush_bot.main"]

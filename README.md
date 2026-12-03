@@ -130,7 +130,12 @@ override the file, so systemd or Docker settings win.
 | `MAX_FILE_MB` | `20` | Size ceiling (Telegram caps bot downloads at 20 MB) |
 | `DEFAULT_LANG` | `en` | Used when neither the message nor the locale says |
 | `TIMEZONE` | `Asia/Tashkent` | Timezone on the recruiter's card |
-| `DB_PATH` | `data/bot.sqlite3` | Where phone numbers and the log live |
+| `DB_PATH` | `data/bot.sqlite3` | Database location — on Railway, put it inside the volume |
+| `USE_WEBHOOK` | `auto` | `false` forces long polling |
+| `WEBHOOK_URL` | *auto* | Public base URL; found by itself on Railway/Render |
+| `WEBHOOK_SECRET` | *derived* | Echoed back by Telegram, so forged updates are rejected |
+| `PORT` | `8080` | Set by the platform |
+| `LOG_LEVEL` | `INFO` | |
 
 ## Commands
 
@@ -144,12 +149,52 @@ override the file, so systemd or Docker settings win.
 Owner and recruiter messages come in English, Russian and Uzbek, picked from
 the person's Telegram language.
 
-## Running on a server
+## Deploy on Railway
+
+Push the repo to GitHub, then in Railway: **New Project → Deploy from GitHub
+repo**. Railway picks up the `Dockerfile` and `railway.toml` on its own.
+
+**1. Add a volume — do this first.** Railway's filesystem is wiped on every
+deploy. Without a volume you lose your owner, your recruiters and every stored
+phone number each time you push, and nothing tells you until CVs stop
+arriving. In the service: **Settings → Volumes → Add volume**, mount path
+`/app/data`. The bot logs a loud warning if you forget.
+
+**2. Set variables** (Settings → Variables):
+
+```
+BOT_TOKEN=123456:your-token
+ADMIN_SECRET=something-random
+DB_PATH=/app/data/bot.sqlite3
+```
+
+**3. Generate a domain.** Settings → Networking → **Generate Domain**. The bot
+detects `RAILWAY_PUBLIC_DOMAIN` and switches from polling to a webhook by
+itself — no URL to configure. Telegram then pushes updates instead of the bot
+asking for them every second, which is cheaper on an hourly-billed box. Skip
+this step and it falls back to polling, which works fine too.
+
+**4. Deploy**, then open the bot in Telegram and `/claim your-admin-secret`.
+
+Notes specific to Railway:
+
+- **Keep replicas at 1.** `railway.toml` pins it. Telegram allows one
+  poller/webhook per token; a second replica silently eats updates.
+- **Don't set a healthcheck path.** In webhook mode the bot answers only on its
+  secret update path, so a check on `/` returns 404 and Railway would restart
+  it forever.
+- Belt and braces: putting `OWNER_IDS` and `RECRUITER_CHAT_IDS` in Railway's
+  variables means access survives even if the database is lost.
+- The container drops to an unprivileged user, and the entrypoint hands the
+  mounted volume over to it first — Railway mounts volumes as root.
+
+## Running on your own server
 
 A systemd unit is in `deploy/rush-recruiter-bot.service` — copy it to
 `/etc/systemd/system/`, adjust the paths, then `systemctl enable --now
-rush-recruiter-bot`. Only one instance may poll a token at a time; a second
-one will fail with a conflict.
+rush-recruiter-bot`. Long polling is the right mode here: no public URL, no
+TLS certificate, nothing to expose. Only one instance may poll a token at a
+time; a second one fails with a conflict.
 
 ## Tests
 
@@ -158,10 +203,10 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-161 tests, no network needed: the file-type gate, phone parsing, every
+188 tests, no network needed: the file-type gate, phone parsing, every
 language, invite-code rules (single use, expiry, revocation, brute-force
-throttling, owner-only commands) and the full handler flows against a fake
-Telegram layer.
+throttling, owner-only commands), deployment config, and the full handler
+flows against a fake Telegram layer.
 
 ## Notes
 

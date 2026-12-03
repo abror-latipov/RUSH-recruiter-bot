@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 from telegram import BotCommand, BotCommandScopeChat
@@ -171,9 +172,71 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     Path(settings.db_path).parent.mkdir(parents=True, exist_ok=True)
+    _warn_about_ephemeral_storage(settings)
     app = build_application(settings)
-    log.info("Starting long polling…")
-    app.run_polling(drop_pending_updates=True)
+
+    if settings.use_webhook:
+        log.info("Starting webhook on port %s → %s", settings.port, settings.webhook_url)
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=settings.port,
+            url_path=settings.webhook_path,
+            webhook_url=settings.full_webhook_url,
+            secret_token=settings.webhook_secret,
+            drop_pending_updates=True,
+        )
+    else:
+        log.info("Starting long polling…")
+        app.run_polling(drop_pending_updates=True)
+
+
+def _warn_about_ephemeral_storage(settings: Settings) -> None:
+    """Loud warning when the database would vanish on the next deploy.
+
+    On Railway, Render, Heroku and friends the container filesystem is reset
+    every restart. Without a mounted volume the bot would silently lose its
+    owner, its recruiters and every stored phone number — and nobody would
+    notice until CVs stopped arriving.
+    """
+    platform = next(
+        (
+            name
+            for name, var in (
+                ("Railway", "RAILWAY_ENVIRONMENT"),
+                ("Render", "RENDER"),
+                ("Heroku", "DYNO"),
+                ("Fly.io", "FLY_APP_NAME"),
+            )
+            if os.environ.get(var)
+        ),
+        None,
+    )
+    if not platform:
+        return
+
+    db_dir = Path(settings.db_path).resolve().parent
+    mounts = {
+        m.strip()
+        for m in os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").split(",")
+        if m.strip()
+    }
+    on_volume = any(
+        db_dir == Path(m).resolve() or Path(m).resolve() in db_dir.parents
+        for m in mounts
+    )
+    if on_volume:
+        log.info("Database on persistent volume: %s", db_dir)
+        return
+
+    log.warning(
+        "%s detected and DB_PATH (%s) is NOT on a persistent volume. "
+        "Owners, recruiters and candidate phone numbers will be WIPED on the "
+        "next deploy or restart. Attach a volume and set DB_PATH inside it. "
+        "As a stopgap, set OWNER_IDS and RECRUITER_CHAT_IDS in the environment "
+        "so access survives a reset.",
+        platform,
+        settings.db_path,
+    )
 
 
 if __name__ == "__main__":

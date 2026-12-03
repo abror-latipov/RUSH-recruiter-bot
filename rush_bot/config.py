@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,9 +65,63 @@ class Settings:
     verify_content: bool = True
     log_level: str = "INFO"
 
+    # Webhook mode. Empty webhook_url means long polling.
+    webhook_url: str = ""
+    webhook_secret: str = ""
+    port: int = 8080
+
     @property
     def accepted_label(self) -> str:
         return " / ".join(e.lstrip(".").upper() for e in self.accepted_extensions)
+
+    @property
+    def use_webhook(self) -> bool:
+        return bool(self.webhook_url)
+
+    @property
+    def webhook_path(self) -> str:
+        """Unguessable URL path, derived from the token so it stays stable."""
+        digest = hashlib.sha256(self.bot_token.encode()).hexdigest()
+        return f"tg/{digest[:32]}"
+
+    @property
+    def full_webhook_url(self) -> str:
+        return f"{self.webhook_url.rstrip('/')}/{self.webhook_path}"
+
+
+def _resolve_webhook_url() -> str:
+    """Where Telegram should POST updates.
+
+    WEBHOOK_URL wins. Otherwise, on a platform that advertises a public domain
+    (Railway, Render), use it — so a deployment needs no extra configuration.
+    USE_WEBHOOK=false forces long polling either way.
+    """
+    mode = os.environ.get("USE_WEBHOOK", "auto").strip().lower()
+    if mode in {"0", "false", "no", "off"}:
+        return ""
+
+    explicit = os.environ.get("WEBHOOK_URL", "").strip()
+    if explicit:
+        return explicit if "://" in explicit else f"https://{explicit}"
+
+    for var in ("RAILWAY_PUBLIC_DOMAIN", "RENDER_EXTERNAL_HOSTNAME"):
+        domain = os.environ.get(var, "").strip()
+        if domain:
+            return domain if "://" in domain else f"https://{domain}"
+
+    return ""
+
+
+def _derive_webhook_secret(token: str) -> str:
+    """Telegram sends this back in a header so we can reject forged requests.
+
+    Derived from the bot token: stable across restarts, and no extra secret
+    for the operator to manage. Telegram allows A-Z a-z 0-9 _ - only.
+    """
+    explicit = os.environ.get("WEBHOOK_SECRET", "").strip()
+    if explicit:
+        return explicit
+    return hashlib.sha256(f"webhook:{token}".encode()).hexdigest()[:48]
 
 
 def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
@@ -107,4 +162,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
         verify_content=os.environ.get("VERIFY_CONTENT", "true").lower()
         not in {"0", "false", "no"},
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        webhook_url=_resolve_webhook_url(),
+        webhook_secret=_derive_webhook_secret(token),
+        port=int(os.environ.get("PORT", "8080") or 8080),
     )
