@@ -13,9 +13,12 @@ COPY rush_bot ./rush_bot
 COPY docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
-# Phone numbers, owners and recruiters live here. Mount a volume on it, or
-# they are lost whenever the container is replaced.
-VOLUME ["/app/data"]
+# Phone numbers, owners and recruiters live in /app/data. Attach a volume to
+# it, or they are lost whenever the container is replaced:
+#   Railway  -> Settings > Volumes, mount path /app/data
+#   Docker   -> docker run -v ./data:/app/data ...
+# No VOLUME instruction here on purpose: Railway rejects it at build
+# validation, and it buys nothing a mount doesn't already give.
 
 RUN useradd --create-home --uid 10001 bot && chown -R bot:bot /app
 
