@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from telegram import BotCommand
+from telegram import BotCommand, BotCommandScopeChat
+from telegram.error import TelegramError
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -43,9 +44,15 @@ def build_application(settings: Settings) -> Application:
     app.bot_data["settings"] = settings
     app.bot_data["storage"] = Storage(settings.db_path)
 
-    # Recruiter / admin commands work in any chat, including groups.
-    app.add_handler(CommandHandler("register", handlers.register))
-    app.add_handler(CommandHandler("unregister", handlers.unregister))
+    # Recruiter / owner commands work in any chat, including groups.
+    app.add_handler(CommandHandler("claim", handlers.claim))
+    app.add_handler(CommandHandler("invite", handlers.invite))
+    app.add_handler(CommandHandler("join", handlers.join))
+    app.add_handler(CommandHandler("recruiters", handlers.recruiters))
+    app.add_handler(CommandHandler("invites", handlers.open_invites))
+    app.add_handler(CommandHandler("revoke", handlers.revoke))
+    app.add_handler(CommandHandler("leave", handlers.leave))
+    app.add_handler(CommandHandler("admin", handlers.admin_help))
     app.add_handler(CommandHandler("whoami", handlers.whoami))
     app.add_handler(CommandHandler("stats", handlers.stats))
 
@@ -83,6 +90,7 @@ def build_application(settings: Settings) -> Application:
 
 async def _post_init(app: Application) -> None:
     me = await app.bot.get_me()
+    app.bot_data["bot_username"] = me.username
     settings: Settings = app.bot_data["settings"]
     await app.bot.set_my_commands(
         [
@@ -91,6 +99,28 @@ async def _post_init(app: Application) -> None:
             BotCommand("help", "How to send your CV"),
         ]
     )
+    # Owners get the admin commands in their own Telegram menu; candidates
+    # only ever see the three above.
+    store_for_menu = app.bot_data["storage"]
+    owner_ids = set(settings.owner_ids) | {
+        r["user_id"] for r in store_for_menu.list_owners()
+    }
+    for owner_id in owner_ids:
+        try:
+            await app.bot.set_my_commands(
+                [
+                    BotCommand("invite", "Invite a recruiter"),
+                    BotCommand("recruiters", "Who receives CVs"),
+                    BotCommand("invites", "Unused invite codes"),
+                    BotCommand("revoke", "Remove a recruiter"),
+                    BotCommand("stats", "Numbers so far"),
+                    BotCommand("admin", "Owner commands"),
+                ],
+                scope=BotCommandScopeChat(chat_id=owner_id),
+            )
+        except TelegramError as exc:
+            log.debug("Could not set owner menu for %s: %s", owner_id, exc)
+
     targets = list(settings.recruiter_chat_ids) + app.bot_data[
         "storage"
     ].recruiter_chat_ids()
@@ -99,9 +129,30 @@ async def _post_init(app: Application) -> None:
     if targets:
         log.info("Recruiter chats: %s", ", ".join(str(t) for t in sorted(set(targets))))
     else:
-        log.warning(
-            "No recruiter chat yet! Have the recruiter open the bot (or add it to "
-            "your hiring group) and send: /register <ADMIN_SECRET>"
+        log.warning("No recruiter chat yet — see the owner setup steps below.")
+
+    store = app.bot_data["storage"]
+    if not settings.owner_ids and not store.owner_count():
+        if settings.admin_secret:
+            log.warning(
+                "No owner yet. Open the bot in Telegram and send: /claim %s",
+                settings.admin_secret,
+            )
+        else:
+            log.warning(
+                "No owner and no ADMIN_SECRET. Set ADMIN_SECRET in .env (then "
+                "send /claim <secret>), or put your Telegram user id in OWNER_IDS."
+            )
+    else:
+        log.info(
+            "Owners: %s",
+            ", ".join(
+                str(o)
+                for o in sorted(
+                    set(settings.owner_ids)
+                    | {r["user_id"] for r in store.list_owners()}
+                )
+            ),
         )
 
 

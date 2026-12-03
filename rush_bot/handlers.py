@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import html
 import logging
+import secrets
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -17,8 +19,15 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
+from .admin_i18n import admin_lang, at
 from .config import Settings
 from .i18n import t
+from .invites import (
+    deep_link,
+    looks_like_code,
+    new_code,
+    normalize_code,
+)
 from .langdetect import pick_language
 from .storage import Storage
 from .vetting import (
@@ -118,6 +127,13 @@ def _candidate_card(
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE:
         return
+
+    # A recruiter opening an invite link arrives here as /start join_RR-....
+    args = context.args or []
+    if args and args[0].lower().startswith("join_"):
+        await join(update, context, code_text=args[0])
+        return
+
     st = _settings(context)
     store = _storage(context)
     user = update.effective_user
@@ -188,6 +204,12 @@ async def text_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user = update.effective_user
     msg = update.effective_message
     assert user is not None and msg is not None
+
+    # A pasted invite code is a recruiter joining, not a candidate talking.
+    if looks_like_code(msg.text):
+        await join(update, context, code_text=msg.text)
+        return
+
     lang = _lang_for(update, context)
 
     row = store.get_candidate(user.id)
@@ -466,51 +488,281 @@ async def flush_pending_file(
 
 # ------------------------------------------------------------ recruiter side
 
-async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/register <secret> — subscribe this chat (or group) to incoming CVs."""
+def _is_owner(context: ContextTypes.DEFAULT_TYPE, user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    st = _settings(context)
+    return user_id in st.owner_ids or _storage(context).is_owner(user_id)
+
+
+def _alang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Admin-side language: the three we ship, else English."""
+    return admin_lang(_lang_for(update, context))
+
+
+def _when(ts: int | None, lang: str, tz: str) -> str:
+    if not ts:
+        return at(lang, "never")
+    try:
+        zone = ZoneInfo(tz)
+    except Exception:
+        zone = None
+    return datetime.fromtimestamp(ts, zone).strftime("%Y-%m-%d %H:%M")
+
+
+async def _deny_non_owner(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, lang: str
+) -> bool:
+    """Reply and return True when the caller is not an owner."""
+    user = update.effective_user
+    if _is_owner(context, user.id if user else None):
+        return False
+    await _reply(update, at(lang, "not_owner"))
+    log.info("Non-owner %s tried an owner command", user.id if user else "?")
+    return True
+
+
+async def claim(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/claim <ADMIN_SECRET> — one-time bootstrap of the first owner."""
     st = _settings(context)
     store = _storage(context)
-    chat = update.effective_chat
-    assert chat is not None
+    user = update.effective_user
+    assert user is not None
+    lang = _alang(update, context)
 
     if not st.admin_secret:
-        await _reply(
-            update,
-            "Registration is disabled. Set ADMIN_SECRET in the bot's .env "
-            "to use /register, or list this chat id in RECRUITER_CHAT_IDS.",
-        )
+        await _reply(update, at(lang, "claim_disabled"))
+        return
+    if st.owner_ids or store.owner_count():
+        await _reply(update, at(lang, "claim_taken"))
         return
 
     args = context.args or []
-    if not args or args[0] != st.admin_secret:
-        await _reply(update, "❌ Wrong or missing secret. Usage: /register <secret>")
-        log.warning("Failed /register attempt in chat %s", chat.id)
+    if not args or not secrets.compare_digest(args[0], st.admin_secret):
+        log.warning("Failed /claim attempt by user %s", user.id)
+        await _reply(update, at(lang, "claim_bad"))
         return
 
-    title = chat.title or chat.full_name or str(chat.id)
-    added = store.add_recruiter(chat.id, title)
+    store.add_owner(user.id, user.full_name)
+    log.info("Owner claimed by user %s (%s)", user.id, user.full_name)
+    await _reply(update, at(lang, "claim_ok"))
+
+
+async def invite(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/invite [name] — mint a single-use code for one recruiter."""
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    assert user is not None
+    lang = _alang(update, context)
+    if await _deny_non_owner(update, context, lang):
+        return
+
+    note = " ".join(context.args or []).strip()[:64]
+    code = new_code()
+    expires_at = (
+        int(time.time()) + st.invite_ttl_hours * 3600
+        if st.invite_ttl_hours > 0
+        else None
+    )
+    store.create_invite(
+        code, created_by=user.id, note=note or None, expires_at=expires_at
+    )
+    log.info("Owner %s created invite %s (%s)", user.id, code, note or "no note")
+
+    link = deep_link(context.application.bot_data.get("bot_username"), code)
     await _reply(
         update,
-        (
-            f"✅ This chat will now receive incoming CVs.\nChat id: <code>{chat.id}</code>"
-            if added
-            else f"ℹ️ This chat is already receiving CVs.\nChat id: <code>{chat.id}</code>"
+        at(
+            lang,
+            "invite_created" if link else "invite_created_nolink",
+            note=f" — {html.escape(note)}" if note else "",
+            link=link or "",
+            code=code,
+            expires=_when(expires_at, lang, st.timezone),
         ),
         parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
     )
 
 
-async def unregister(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def join(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    code_text: str | None = None,
+) -> None:
+    """/join <code> — redeem an invite so this chat receives CVs."""
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    chat = update.effective_chat
+    assert user is not None and chat is not None
+    lang = _alang(update, context)
+
+    window = st.code_attempt_window_minutes * 60
+    if store.recent_redeem_attempts(user.id, window) >= st.max_code_attempts:
+        log.warning("Throttled invite attempts from user %s", user.id)
+        await _reply(
+            update,
+            at(lang, "throttled", minutes=st.code_attempt_window_minutes),
+        )
+        return
+
+    raw = code_text if code_text is not None else " ".join(context.args or [])
+    code = normalize_code(raw)
+    if not code:
+        await _reply(update, at(lang, "need_code"), parse_mode=ParseMode.HTML)
+        return
+
+    invite_row = store.get_invite(code)
+    if invite_row is None:
+        store.log_redeem_attempt(user.id)
+        log.info("Invalid invite code from user %s", user.id)
+        await _reply(update, at(lang, "code_invalid"))
+        return
+    if invite_row["revoked_at"]:
+        await _reply(update, at(lang, "code_revoked"))
+        return
+    if invite_row["used_at"]:
+        await _reply(update, at(lang, "code_used"))
+        return
+    if invite_row["expires_at"] and invite_row["expires_at"] < int(time.time()):
+        await _reply(update, at(lang, "code_expired"))
+        return
+
+    # Valid code. Don't burn it if this chat is already on the list.
+    if chat.id in _recruiter_targets(context):
+        await _reply(update, at(lang, "already_member"))
+        return
+
+    is_group = chat.type != ChatType.PRIVATE
+    store.add_recruiter(
+        chat.id,
+        chat.title or user.full_name or str(chat.id),
+        user_id=user.id,
+        username=user.username,
+        chat_type=str(chat.type),
+        invited_by=invite_row["created_by"],
+        invite_code=code,
+    )
+    store.mark_invite_used(code, user.id, user.full_name)
+    store.clear_redeem_attempts(user.id)
+    log.info(
+        "Invite %s redeemed by user %s into chat %s", code, user.id, chat.id
+    )
+    await _reply(update, at(lang, "joined_group" if is_group else "joined"))
+
+
+async def recruiters(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/recruiters — who currently receives CVs."""
+    st = _settings(context)
+    store = _storage(context)
+    lang = _alang(update, context)
+    if await _deny_non_owner(update, context, lang):
+        return
+
+    rows = store.list_recruiters()
+    known = {r["chat_id"] for r in rows}
+    extra = [c for c in st.recruiter_chat_ids if c not in known]
+    if not rows and not extra:
+        await _reply(update, at(lang, "roster_empty"))
+        return
+
+    lines = [at(lang, "roster_header", count=len(rows) + len(extra))]
+    n = 0
+    for r in rows:
+        n += 1
+        who = html.escape(r["title"] or str(r["chat_id"]))
+        handle = f" @{html.escape(r['username'])}" if r["username"] else ""
+        kind = " 👥" if (r["chat_type"] or "") not in ("private", "") else ""
+        lines.append(
+            f"{n}. <b>{who}</b>{handle}{kind}\n"
+            f"    <code>{r['chat_id']}</code> · {_when(r['added_at'], lang, st.timezone)}"
+        )
+    for chat_id in extra:
+        n += 1
+        lines.append(f"{n}. <code>{chat_id}</code> · .env")
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def open_invites(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/invites — codes minted but not yet used."""
+    st = _settings(context)
+    store = _storage(context)
+    lang = _alang(update, context)
+    if await _deny_non_owner(update, context, lang):
+        return
+
+    rows = store.list_open_invites()
+    if not rows:
+        await _reply(update, at(lang, "invites_empty"))
+        return
+    lines = [at(lang, "invites_header", count=len(rows))]
+    for r in rows:
+        note = f" — {html.escape(r['note'])}" if r["note"] else ""
+        lines.append(
+            f"<code>{r['code']}</code>{note}\n"
+            f"    ⏳ {_when(r['expires_at'], lang, st.timezone)}"
+        )
+    await _reply(update, "\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/revoke <chat id | @username | code> — remove a recruiter or invite."""
+    st = _settings(context)
+    store = _storage(context)
+    lang = _alang(update, context)
+    if await _deny_non_owner(update, context, lang):
+        return
+
+    args = context.args or []
+    if not args:
+        await _reply(update, at(lang, "revoke_usage"), parse_mode=ParseMode.HTML)
+        return
+    needle = args[0]
+
+    # An unused invite code can be cancelled the same way.
+    code = normalize_code(needle)
+    if code and store.revoke_invite(code):
+        log.info("Invite %s revoked", code)
+        await _reply(update, at(lang, "revoked_ok", who=code))
+        return
+
+    row = store.find_recruiter(needle)
+    if row is None:
+        if needle.lstrip("-").isdigit() and int(needle) in st.recruiter_chat_ids:
+            await _reply(
+                update,
+                f"<code>{html.escape(needle)}</code> comes from "
+                "RECRUITER_CHAT_IDS in the bot's .env — remove it there and "
+                "restart the bot.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await _reply(update, at(lang, "revoke_missing"))
+        return
+
+    store.remove_recruiter(row["chat_id"])
+    who = row["title"] or str(row["chat_id"])
+    log.info("Recruiter chat %s revoked", row["chat_id"])
+    await _reply(update, at(lang, "revoked_ok", who=html.escape(who)))
+
+
+async def leave(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/leave — this chat opts out of receiving CVs."""
     store = _storage(context)
     chat = update.effective_chat
     assert chat is not None
+    lang = _alang(update, context)
     removed = store.remove_recruiter(chat.id)
-    await _reply(
-        update,
-        "✅ Stopped sending CVs to this chat."
-        if removed
-        else "ℹ️ This chat was not registered.",
-    )
+    await _reply(update, at(lang, "left_ok" if removed else "not_member"))
+
+
+async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lang = _alang(update, context)
+    if await _deny_non_owner(update, context, lang):
+        return
+    await _reply(update, at(lang, "owner_help"), parse_mode=ParseMode.HTML)
 
 
 async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -528,9 +780,12 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     store = _storage(context)
     chat = update.effective_chat
+    user = update.effective_user
     assert chat is not None
-    if chat.id not in _recruiter_targets(context):
-        return  # silently ignore for non-recruiters
+    if chat.id not in _recruiter_targets(context) and not _is_owner(
+        context, user.id if user else None
+    ):
+        return  # silently ignore for everyone else
     s = store.stats()
     await _reply(
         update,

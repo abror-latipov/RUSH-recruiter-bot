@@ -96,7 +96,11 @@ class FakeApplication:
 class FakeContext:
     def __init__(self, settings: Settings, storage: Storage, bot: FakeBot) -> None:
         self.application = FakeApplication(
-            {"settings": settings, "storage": storage}
+            {
+                "settings": settings,
+                "storage": storage,
+                "bot_username": "rush_recruiter_bot",
+            }
         )
         self.bot = bot
         self.user_data: dict[str, Any] = {}

@@ -7,6 +7,7 @@ import pytest
 from rush_bot import handlers
 from tests.conftest import (
     RECRUITER_CHAT,
+    FakeChat,
     FakeContact,
     FakeDocument,
     FakeMessage,
@@ -204,32 +205,115 @@ async def test_require_phone_can_be_switched_off(settings, storage, bot):
 
 # ----------------------------------------------------------- recruiter side
 
-async def test_register_requires_the_secret(context, storage):
-    u = _update(text="/register wrong")
-    context.args = ["wrong"]
-    await handlers.register(u, context)
-    assert storage.recruiter_chat_ids() == []
-    assert "Wrong or missing secret" in _last(u)
+async def test_owner_claim_then_invite_then_join(settings, storage, bot):
+    """The whole access path: claim, invite, redeem — no shared secret reused."""
+    from dataclasses import replace
+
+    from tests.conftest import FakeContext
+
+    ctx = FakeContext(replace(settings, recruiter_chat_ids=[]), storage, bot)
+
+    # Owner claims the bot once with ADMIN_SECRET.
+    owner = FakeUser(id=7, full_name="Bek Owner", username="bek", language_code="en")
+    u = _update(text="/claim s3cret", user=owner)
+    ctx.args = ["s3cret"]
+    await handlers.claim(u, ctx)
+    assert storage.is_owner(7)
+    assert "owner of this bot" in _last(u)
+
+    # The secret is spent: nobody else can claim.
+    other = FakeUser(id=8, full_name="Someone Else", username="else", language_code="en")
+    u2 = _update(text="/claim s3cret", user=other)
+    ctx.args = ["s3cret"]
+    await handlers.claim(u2, ctx)
+    assert not storage.is_owner(8)
+    assert "already has an owner" in _last(u2)
+
+    # Owner mints an invite; the reply carries a usable deep link.
+    u3 = _update(text="/invite Nigora", user=owner)
+    ctx.args = ["Nigora"]
+    await handlers.invite(u3, ctx)
+    code = storage.list_open_invites()[0]["code"]
+    assert code in _last(u3)
+    assert f"?start=join_{code}" in _last(u3)
+    assert "Nigora" in _last(u3)
+
+    # The recruiter redeems it in their own chat.
+    recruiter = FakeUser(id=99, full_name="Nigora Yusupova", username="nigora", language_code="en")
+    u4 = FakeUpdate(
+        effective_message=FakeMessage(text=f"/join {code}"),
+        effective_user=recruiter,
+        effective_chat=FakeChat(id=99, type="private"),
+    )
+    ctx.args = [code]
+    await handlers.join(u4, ctx)
+
+    assert storage.recruiter_chat_ids() == [99]
+    assert "You're in" in _last(u4)
+
+    row = storage.list_recruiters()[0]
+    assert row["user_id"] == 99
+    assert row["username"] == "nigora"
+    assert row["invited_by"] == 7           # audit trail back to the owner
+    assert row["invite_code"] == code
+    assert storage.get_invite(code)["used_by"] == 99
 
 
-async def test_register_adds_the_chat(context, storage):
-    u = _update(text="/register s3cret")
-    context.args = ["s3cret"]
-    await handlers.register(u, context)
-    assert 42 in storage.recruiter_chat_ids()
+async def test_invite_code_works_only_once(settings, storage, bot):
+    from dataclasses import replace
 
-    # idempotent
-    u2 = _update(text="/register s3cret")
-    context.args = ["s3cret"]
-    await handlers.register(u2, context)
-    assert storage.recruiter_chat_ids().count(42) == 1
-    assert "already" in _last(u2)
+    from tests.conftest import FakeContext
+
+    ctx = FakeContext(replace(settings, recruiter_chat_ids=[], owner_ids=[7]), storage, bot)
+    ctx.args = []
+    await handlers.invite(_update(user=FakeUser(id=7, language_code="en")), ctx)
+    code = storage.list_open_invites()[0]["code"]
+
+    first = FakeUpdate(
+        effective_message=FakeMessage(),
+        effective_user=FakeUser(id=99, language_code="en"),
+        effective_chat=FakeChat(id=99),
+    )
+    await handlers.join(first, ctx, code_text=code)
+    assert "You're in" in _last(first)
+
+    second = FakeUpdate(
+        effective_message=FakeMessage(),
+        effective_user=FakeUser(id=100, language_code="en"),
+        effective_chat=FakeChat(id=100),
+    )
+    await handlers.join(second, ctx, code_text=code)
+    assert "already been used" in _last(second)
+    assert storage.recruiter_chat_ids() == [99]
 
 
-async def test_unregister_removes_the_chat(context, storage):
+async def test_only_owner_can_invite(context, storage):
+    # Default fake user has an uz-UZ locale, so the refusal arrives in Uzbek.
+    u = _update(text="/invite", user=FakeUser(id=12345))
+    await handlers.invite(u, context)
+    assert storage.list_open_invites() == []
+    assert "faqat botning egasi" in _last(u)
+
+
+@pytest.mark.parametrize(
+    "locale,marker",
+    [
+        ("en", "Only the bot owner"),
+        ("ru-RU", "только владелец"),
+        ("uz-UZ", "faqat botning egasi"),
+        ("ko", "Only the bot owner"),   # no admin translation -> English
+    ],
+)
+async def test_admin_messages_are_localised(context, storage, locale, marker):
+    u = _update(text="/invite", user=FakeUser(id=12345, language_code=locale))
+    await handlers.invite(u, context)
+    assert marker in _last(u)
+
+
+async def test_leave_removes_the_chat(context, storage):
     storage.add_recruiter(42, "Hiring group")
-    u = _update(text="/unregister")
-    await handlers.unregister(u, context)
+    u = _update(text="/leave")
+    await handlers.leave(u, context)
     assert storage.recruiter_chat_ids() == []
 
 

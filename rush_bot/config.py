@@ -40,7 +40,7 @@ def _split_ids(raw: str) -> list[int]:
             out.append(int(chunk))
         except ValueError:
             raise SystemExit(
-                f"Invalid chat id in RECRUITER_CHAT_IDS: {chunk!r} "
+                f"Invalid id in RECRUITER_CHAT_IDS/OWNER_IDS: {chunk!r} "
                 "(must be a number, e.g. 123456789 or -1001234567890)"
             )
     return out
@@ -50,7 +50,11 @@ def _split_ids(raw: str) -> list[int]:
 class Settings:
     bot_token: str
     recruiter_chat_ids: list[int] = field(default_factory=list)
+    owner_ids: list[int] = field(default_factory=list)
     admin_secret: str = ""
+    invite_ttl_hours: int = 168  # 7 days
+    max_code_attempts: int = 5
+    code_attempt_window_minutes: int = 30
     db_path: Path = Path("data/bot.sqlite3")
     default_lang: str = "en"
     timezone: str = "Asia/Tashkent"
@@ -86,7 +90,13 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
     return Settings(
         bot_token=token,
         recruiter_chat_ids=_split_ids(os.environ.get("RECRUITER_CHAT_IDS", "")),
+        owner_ids=_split_ids(os.environ.get("OWNER_IDS", "")),
         admin_secret=os.environ.get("ADMIN_SECRET", "").strip(),
+        invite_ttl_hours=int(os.environ.get("INVITE_TTL_HOURS", "168") or 168),
+        max_code_attempts=int(os.environ.get("MAX_CODE_ATTEMPTS", "5") or 5),
+        code_attempt_window_minutes=int(
+            os.environ.get("CODE_ATTEMPT_WINDOW_MINUTES", "30") or 30
+        ),
         db_path=Path(os.environ.get("DB_PATH", "data/bot.sqlite3")),
         default_lang=os.environ.get("DEFAULT_LANG", "en").strip().lower() or "en",
         timezone=os.environ.get("TIMEZONE", "Asia/Tashkent").strip() or "UTC",

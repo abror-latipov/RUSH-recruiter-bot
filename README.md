@@ -38,7 +38,11 @@ candidate                        bot                         recruiter
   locale.
 - **One clear card per CV** for the recruiter: the file, plus name, phone,
   `@username`, user id and timestamp.
-- **Several recruiters, or a group.** Any number of chats can receive CVs.
+- **Recruiters let themselves in, by invitation only.** You run `/invite` and
+  get a one-time link. The recruiter taps it and starts receiving CVs. Each
+  code works once, expires, and is recorded against the person who used it, so
+  `/recruiters` always answers "who can see our candidates?" and `/revoke`
+  answers it differently. No shared password that leaks and never rotates.
 - **Audit log.** Every submission — accepted or refused, and why — in SQLite.
 
 ## Setup
@@ -72,18 +76,39 @@ or with Docker:
 docker compose up -d --build
 ```
 
-**4. Point it at the recruiter.** With the bot running, the recruiter opens it
-in Telegram and sends:
+**4. Claim the bot.** Open it in Telegram and send, once:
 
 ```
-/register your-admin-secret
+/claim your-admin-secret
 ```
 
-From then on every accepted CV lands in that chat. To use a team group
-instead: add the bot to the group and send the same command there. Repeat for
-as many recruiters as you like; `/unregister` stops it.
+You're now the owner. The secret stops working from this moment, so it can't
+be reused or leaked into someone else's hands. (Prefer not to use a secret at
+all? Send `/whoami`, put the user id it reports in `OWNER_IDS`, restart.)
+
+**5. Invite your recruiters.**
+
+```
+/invite Nigora
+```
+
+You get back a one-time `t.me` link. Send it to her; she taps it and is in.
+For a team group instead: add the bot to the group and send `/join RR-XXXX-XXXX`
+there. Repeat per recruiter — every one of them receives every CV that passes
+the filter.
 
 That's it — send the bot a `.jpg` and then a `.pdf` to see both paths.
+
+### Managing access
+
+```
+/invite [name]                  one-time invite link
+/invites                        codes issued but not yet used
+/recruiters                     who receives CVs, and who invited them
+/revoke <id | @username>        remove a recruiter
+/revoke RR-XXXX-XXXX            cancel an invite before it is used
+/leave                          a recruiter opts themselves out
+```
 
 ## Configuration
 
@@ -93,8 +118,12 @@ override the file, so systemd or Docker settings win.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `BOT_TOKEN` | *required* | Token from @BotFather |
-| `RECRUITER_CHAT_IDS` | *empty* | Chat ids that receive CVs, comma-separated. Optional if you use `/register` |
-| `ADMIN_SECRET` | *empty* | Secret for `/register`. Registration is off while this is empty |
+| `OWNER_IDS` | *empty* | Telegram user ids who may invite and revoke |
+| `ADMIN_SECRET` | *empty* | One-time `/claim` secret; dead once an owner exists |
+| `RECRUITER_CHAT_IDS` | *empty* | Chat ids that always receive CVs, bypassing invites |
+| `INVITE_TTL_HOURS` | `168` | Invite lifetime; `0` for no expiry |
+| `MAX_CODE_ATTEMPTS` | `5` | Wrong codes allowed per person per window |
+| `CODE_ATTEMPT_WINDOW_MINUTES` | `30` | That window |
 | `ACCEPTED_EXTENSIONS` | `.pdf,.docx` | Formats to accept |
 | `VERIFY_CONTENT` | `true` | Also check the file's first bytes against its extension |
 | `REQUIRE_PHONE` | `true` | Demand a phone number before forwarding |
@@ -107,8 +136,13 @@ override the file, so systemd or Docker settings win.
 
 **Candidates:** `/start`, `/phone` (change number), `/help`.
 
-**Recruiters:** `/register <secret>`, `/unregister`, `/whoami` (shows this
-chat's id), `/stats`.
+**Recruiters:** `/join <code>`, `/stats`, `/leave`, `/whoami`.
+
+**Owner:** `/claim <secret>` (once), `/invite`, `/invites`, `/recruiters`,
+`/revoke`, `/admin` for the list.
+
+Owner and recruiter messages come in English, Russian and Uzbek, picked from
+the person's Telegram language.
 
 ## Running on a server
 
@@ -124,8 +158,10 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-116 tests, no network needed: the file-type gate, phone parsing, every
-language, and the full handler flows against a fake Telegram layer.
+161 tests, no network needed: the file-type gate, phone parsing, every
+language, invite-code rules (single use, expiry, revocation, brute-force
+throttling, owner-only commands) and the full handler flows against a fake
+Telegram layer.
 
 ## Notes
 
@@ -136,7 +172,11 @@ language, and the full handler flows against a fake Telegram layer.
   without storing CVs on disk. With `VERIFY_CONTENT=true` a file is downloaded
   to memory to check its header, and discarded.
 - SQLite keeps candidate phone numbers. That is personal data: back the file up
-  with care, and delete it when you no longer need it.
+  with care, and delete it when you no longer need it. `/recruiters` tells you
+  who currently has access to it.
+- An invite link is a key. It works once, but anyone who sees it before the
+  intended recruiter can use it, so send it directly to the person — then
+  `/invites` will show it as still open, and `/revoke` cancels it.
 - The bot does not open or scan CV contents. Recruiters should still treat
   attachments from strangers as untrusted.
 
@@ -144,14 +184,16 @@ language, and the full handler flows against a fake Telegram layer.
 
 ```
 rush_bot/
-  config.py      .env + environment loading
-  langdetect.py  which language to answer in
-  i18n.py        the 17 translations
-  vetting.py     file-type gate, phone parsing  (pure functions)
-  storage.py     SQLite: candidates, recruiters, submission log
-  handlers.py    candidate and recruiter flows
-  main.py        handler wiring, long polling
-tests/           116 tests
+  config.py       .env + environment loading
+  langdetect.py   which language to answer in
+  i18n.py         the 17 candidate translations
+  admin_i18n.py   owner/recruiter strings (en, ru, uz)
+  vetting.py      file-type gate, phone parsing   (pure functions)
+  invites.py      invite-code generation/parsing  (pure functions)
+  storage.py      SQLite: candidates, owners, invites, recruiters, log
+  handlers.py     candidate, recruiter and owner flows
+  main.py         handler wiring, long polling
+tests/            161 tests
 deploy/          systemd unit
 ```
 
