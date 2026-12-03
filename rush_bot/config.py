@@ -130,6 +130,27 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
 
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
+        # On a hosting platform there is no .env file to copy — the variable
+        # has to be set in that platform's own settings.
+        platform = next(
+            (
+                name
+                for name, var in (
+                    ("Railway", "RAILWAY_ENVIRONMENT"),
+                    ("Render", "RENDER"),
+                    ("Heroku", "DYNO"),
+                    ("Fly.io", "FLY_APP_NAME"),
+                )
+                if os.environ.get(var)
+            ),
+            None,
+        )
+        if platform:
+            raise SystemExit(
+                f"BOT_TOKEN is not set.\nAdd it in {platform}'s service "
+                "variables (paste the @BotFather token bare, with no quotes). "
+                "A .env file is not read here."
+            )
         raise SystemExit(
             "BOT_TOKEN is not set.\n"
             "Copy .env.example to .env and put your @BotFather token in it."
