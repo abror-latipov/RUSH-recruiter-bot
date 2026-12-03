@@ -1,0 +1,29 @@
+# Install:
+#   sudo cp deploy/rush-recruiter-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rush-recruiter-bot
+# Adjust User= and the two paths below to match your server.
+
+[Unit]
+Description=Rush Recruiter Bot (Telegram CV intake)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bot
+WorkingDirectory=/opt/rush-recruiter-bot
+EnvironmentFile=/opt/rush-recruiter-bot/.env
+ExecStart=/opt/rush-recruiter-bot/.venv/bin/python -m rush_bot.main
+Restart=always
+RestartSec=5
+
+# hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/rush-recruiter-bot/data
+
+[Install]
+WantedBy=multi-user.target

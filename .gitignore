@@ -1,0 +1,24 @@
+# secrets — never commit
+.env
+*.env
+!.env.example
+
+# bot state
+data/
+*.sqlite3
+*.sqlite3-journal
+*.state
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# editors / os
+.vscode/
+.idea/
+.DS_Store

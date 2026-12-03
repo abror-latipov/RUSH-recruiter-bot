@@ -1,0 +1,556 @@
+"""Telegram handlers: candidate side and recruiter side."""
+
+from __future__ import annotations
+
+import html
+import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from telegram import (
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
+from telegram.constants import ChatType, ParseMode
+from telegram.error import TelegramError
+from telegram.ext import ContextTypes
+
+from .config import Settings
+from .i18n import t
+from .langdetect import pick_language
+from .storage import Storage
+from .vetting import (
+    content_matches_extension,
+    is_accepted_document,
+    normalize_phone,
+)
+
+log = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------- helpers
+
+def _settings(context: ContextTypes.DEFAULT_TYPE) -> Settings:
+    return context.application.bot_data["settings"]
+
+
+def _storage(context: ContextTypes.DEFAULT_TYPE) -> Storage:
+    return context.application.bot_data["storage"]
+
+
+def _lang_for(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Language to answer in: this message's text first, then client locale."""
+    st = _settings(context)
+    store = _storage(context)
+    msg = update.effective_message
+    user = update.effective_user
+    text = (msg.text or msg.caption) if msg else None
+    row = store.get_candidate(user.id) if user else None
+    stored = row["lang"] if row else None
+    lang = pick_language(
+        text,
+        user.language_code if user else None,
+        stored,
+        st.default_lang,
+    )
+    if user and lang != stored:
+        store.upsert_candidate(user.id, lang=lang)
+    return lang
+
+
+def _fmt(context: ContextTypes.DEFAULT_TYPE) -> dict[str, object]:
+    st = _settings(context)
+    return {"formats": st.accepted_label, "max_mb": st.max_file_mb}
+
+
+def _phone_keyboard(lang: str) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(t(lang, "btn_phone"), request_contact=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
+async def _reply(update: Update, text: str, **kwargs: object) -> None:
+    msg = update.effective_message
+    if msg is not None:
+        await msg.reply_text(text, **kwargs)  # type: ignore[arg-type]
+
+
+def _recruiter_targets(context: ContextTypes.DEFAULT_TYPE) -> list[int]:
+    """Env-configured recruiters plus any registered at runtime, deduped."""
+    st = _settings(context)
+    seen: list[int] = list(st.recruiter_chat_ids)
+    for chat_id in _storage(context).recruiter_chat_ids():
+        if chat_id not in seen:
+            seen.append(chat_id)
+    return seen
+
+
+def _candidate_card(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, phone: str | None
+) -> str:
+    """HTML caption the recruiter sees above the attached CV."""
+    st = _settings(context)
+    user = update.effective_user
+    assert user is not None
+    name = html.escape(user.full_name or "—")
+    username = f"@{user.username}" if user.username else "—"
+    try:
+        now = datetime.now(ZoneInfo(st.timezone))
+    except Exception:  # unknown tz name in config
+        now = datetime.now()
+    lines = [
+        "📨 <b>New CV</b>",
+        f"👤 <b>Name:</b> {name}",
+        f"📱 <b>Phone:</b> <code>{html.escape(phone or '—')}</code>",
+        f"💬 <b>Telegram:</b> {html.escape(username)}",
+        f"🆔 <b>User ID:</b> <code>{user.id}</code>",
+        f"🕒 {now:%Y-%m-%d %H:%M} ({html.escape(st.timezone)})",
+    ]
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------- candidate: basics
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE:
+        return
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    assert user is not None
+    lang = _lang_for(update, context)
+    store.upsert_candidate(
+        user.id,
+        full_name=user.full_name,
+        username=user.username,
+        lang=lang,
+    )
+    await _reply(update, t(lang, "greeting", **_fmt(context)))
+
+    if st.require_phone and not store.get_phone(user.id):
+        store.upsert_candidate(user.id, awaiting_phone=True)
+        await _reply(
+            update,
+            t(lang, "ask_phone"),
+            reply_markup=_phone_keyboard(lang),
+        )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lang = _lang_for(update, context)
+    await _reply(update, t(lang, "help", **_fmt(context)))
+
+
+async def phone_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Let a candidate re-enter their phone number."""
+    store = _storage(context)
+    user = update.effective_user
+    assert user is not None
+    lang = _lang_for(update, context)
+    store.upsert_candidate(user.id, awaiting_phone=True)
+    await _reply(
+        update, t(lang, "ask_phone"), reply_markup=_phone_keyboard(lang)
+    )
+
+
+async def contact_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The candidate tapped the 'share my number' button."""
+    store = _storage(context)
+    user = update.effective_user
+    msg = update.effective_message
+    assert user is not None and msg is not None and msg.contact is not None
+    lang = _lang_for(update, context)
+
+    phone = normalize_phone(msg.contact.phone_number) or msg.contact.phone_number
+    store.upsert_candidate(
+        user.id,
+        phone=phone,
+        full_name=user.full_name,
+        username=user.username,
+        awaiting_phone=False,
+    )
+    await _reply(
+        update,
+        t(lang, "phone_saved", phone=phone, **_fmt(context)),
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    await flush_pending_file(update, context)
+
+
+async def text_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Plain text: either the phone number we are waiting for, or a nudge."""
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    msg = update.effective_message
+    assert user is not None and msg is not None
+    lang = _lang_for(update, context)
+
+    row = store.get_candidate(user.id)
+    awaiting = bool(row["awaiting_phone"]) if row else True
+    has_phone = bool(row["phone"]) if row else False
+
+    if st.require_phone and not has_phone:
+        phone = normalize_phone(msg.text)
+        if phone:
+            store.upsert_candidate(
+                user.id,
+                phone=phone,
+                full_name=user.full_name,
+                username=user.username,
+                awaiting_phone=False,
+            )
+            await _reply(
+                update,
+                t(lang, "phone_saved", phone=phone, **_fmt(context)),
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            await flush_pending_file(update, context)
+            return
+        if awaiting:
+            await _reply(
+                update,
+                t(lang, "invalid_phone"),
+                reply_markup=_phone_keyboard(lang),
+            )
+            return
+        store.upsert_candidate(user.id, awaiting_phone=True)
+        await _reply(
+            update,
+            t(lang, "need_phone_first"),
+            reply_markup=_phone_keyboard(lang),
+        )
+        return
+
+    # Phone already on file: they are chatting, or pasted a CV as text.
+    await _reply(update, t(lang, "text_not_accepted", **_fmt(context)))
+
+
+async def wrong_media(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Photos, voice notes, videos, stickers, audio — anything but a document."""
+    store = _storage(context)
+    user = update.effective_user
+    msg = update.effective_message
+    assert user is not None and msg is not None
+    lang = _lang_for(update, context)
+
+    key = "photo_not_accepted" if msg.photo else "media_not_accepted"
+    store.log_submission(
+        user.id,
+        phone=store.get_phone(user.id),
+        file_name=None,
+        file_id=None,
+        mime=None,
+        size=None,
+        accepted=False,
+        reason="not-a-document",
+    )
+    await _reply(update, t(lang, key, **_fmt(context)))
+
+
+# ------------------------------------------------------- candidate: documents
+
+async def document_received(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    msg = update.effective_message
+    assert user is not None and msg is not None
+    doc = msg.document
+    assert doc is not None
+    lang = _lang_for(update, context)
+
+    file_name = doc.file_name or ""
+    phone = store.get_phone(user.id)
+
+    # 1. Right format?
+    if not is_accepted_document(file_name, doc.mime_type, st.accepted_extensions):
+        store.log_submission(
+            user.id,
+            phone=phone,
+            file_name=file_name,
+            file_id=doc.file_id,
+            mime=doc.mime_type,
+            size=doc.file_size,
+            accepted=False,
+            reason="wrong-format",
+        )
+        await _reply(
+            update,
+            t(
+                lang,
+                "wrong_format",
+                filename=file_name or "—",
+                **_fmt(context),
+            ),
+        )
+        return
+
+    # 2. Not too big?
+    if doc.file_size and doc.file_size > st.max_file_mb * 1024 * 1024:
+        store.log_submission(
+            user.id,
+            phone=phone,
+            file_name=file_name,
+            file_id=doc.file_id,
+            mime=doc.mime_type,
+            size=doc.file_size,
+            accepted=False,
+            reason="too-big",
+        )
+        await _reply(update, t(lang, "too_big", **_fmt(context)))
+        return
+
+    # 3. Is it really that format, or an executable wearing a .pdf name?
+    if st.verify_content:
+        try:
+            tg_file = await doc.get_file()
+            head = bytes(await tg_file.download_as_bytearray())[:8]
+        except TelegramError as exc:
+            # Too large to download, or a transient API problem: trust the
+            # extension rather than turning a good candidate away.
+            log.info("Skipping content check for %s: %s", file_name, exc)
+        else:
+            if not content_matches_extension(head, file_name):
+                store.log_submission(
+                    user.id,
+                    phone=phone,
+                    file_name=file_name,
+                    file_id=doc.file_id,
+                    mime=doc.mime_type,
+                    size=doc.file_size,
+                    accepted=False,
+                    reason="content-mismatch",
+                )
+                log.warning(
+                    "Content/extension mismatch from user %s: %r",
+                    user.id,
+                    file_name,
+                )
+                await _reply(
+                    update,
+                    t(
+                        lang,
+                        "wrong_format",
+                        filename=file_name or "—",
+                        **_fmt(context),
+                    ),
+                )
+                return
+
+    # 4. Phone on file?
+    if st.require_phone and not phone:
+        store.upsert_candidate(
+            user.id,
+            full_name=user.full_name,
+            username=user.username,
+            awaiting_phone=True,
+        )
+        # Remember the file so they don't have to send it twice.
+        context.user_data["pending_file_id"] = doc.file_id
+        context.user_data["pending_file_name"] = file_name
+        await _reply(
+            update,
+            t(lang, "need_phone_first"),
+            reply_markup=_phone_keyboard(lang),
+        )
+        return
+
+    await _forward_to_recruiters(
+        update,
+        context,
+        file_id=doc.file_id,
+        file_name=file_name,
+        mime=doc.mime_type,
+        size=doc.file_size,
+        phone=phone,
+        lang=lang,
+    )
+
+
+async def _forward_to_recruiters(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    file_id: str,
+    file_name: str,
+    mime: str | None,
+    size: int | None,
+    phone: str | None,
+    lang: str,
+) -> None:
+    st = _settings(context)
+    store = _storage(context)
+    user = update.effective_user
+    assert user is not None
+
+    targets = _recruiter_targets(context)
+    if not targets:
+        log.error(
+            "No recruiter chat configured — CV from %s (%s) was not delivered.",
+            user.id,
+            phone,
+        )
+        await _reply(update, t(lang, "error"))
+        return
+
+    caption = _candidate_card(update, context, phone)
+    delivered = 0
+    for chat_id in targets:
+        try:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=file_id,
+                filename=file_name or None,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+            delivered += 1
+        except TelegramError as exc:
+            log.warning("Could not deliver to recruiter chat %s: %s", chat_id, exc)
+
+    store.log_submission(
+        user.id,
+        phone=phone,
+        file_name=file_name,
+        file_id=file_id,
+        mime=mime,
+        size=size,
+        accepted=delivered > 0,
+        reason=None if delivered else "delivery-failed",
+    )
+
+    if delivered == 0:
+        await _reply(update, t(lang, "error"))
+        return
+
+    context.user_data.pop("pending_file_id", None)
+    context.user_data.pop("pending_file_name", None)
+    await _reply(
+        update,
+        t(lang, "received", phone=phone or "—", **_fmt(context)),
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
+async def flush_pending_file(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """After a phone arrives, send on the CV the candidate already uploaded."""
+    store = _storage(context)
+    user = update.effective_user
+    if user is None:
+        return
+    file_id = context.user_data.get("pending_file_id")
+    if not file_id:
+        return
+    phone = store.get_phone(user.id)
+    if not phone:
+        return
+    lang = _lang_for(update, context)
+    await _forward_to_recruiters(
+        update,
+        context,
+        file_id=file_id,
+        file_name=context.user_data.get("pending_file_name", ""),
+        mime=None,
+        size=None,
+        phone=phone,
+        lang=lang,
+    )
+
+
+# ------------------------------------------------------------ recruiter side
+
+async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/register <secret> — subscribe this chat (or group) to incoming CVs."""
+    st = _settings(context)
+    store = _storage(context)
+    chat = update.effective_chat
+    assert chat is not None
+
+    if not st.admin_secret:
+        await _reply(
+            update,
+            "Registration is disabled. Set ADMIN_SECRET in the bot's .env "
+            "to use /register, or list this chat id in RECRUITER_CHAT_IDS.",
+        )
+        return
+
+    args = context.args or []
+    if not args or args[0] != st.admin_secret:
+        await _reply(update, "❌ Wrong or missing secret. Usage: /register <secret>")
+        log.warning("Failed /register attempt in chat %s", chat.id)
+        return
+
+    title = chat.title or chat.full_name or str(chat.id)
+    added = store.add_recruiter(chat.id, title)
+    await _reply(
+        update,
+        (
+            f"✅ This chat will now receive incoming CVs.\nChat id: <code>{chat.id}</code>"
+            if added
+            else f"ℹ️ This chat is already receiving CVs.\nChat id: <code>{chat.id}</code>"
+        ),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def unregister(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store = _storage(context)
+    chat = update.effective_chat
+    assert chat is not None
+    removed = store.remove_recruiter(chat.id)
+    await _reply(
+        update,
+        "✅ Stopped sending CVs to this chat."
+        if removed
+        else "ℹ️ This chat was not registered.",
+    )
+
+
+async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    user = update.effective_user
+    assert chat is not None
+    await _reply(
+        update,
+        f"Chat id: <code>{chat.id}</code>\n"
+        f"Your user id: <code>{user.id if user else '—'}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    store = _storage(context)
+    chat = update.effective_chat
+    assert chat is not None
+    if chat.id not in _recruiter_targets(context):
+        return  # silently ignore for non-recruiters
+    s = store.stats()
+    await _reply(
+        update,
+        "📊 <b>Stats</b>\n"
+        f"Candidates: {s['candidates']}\n"
+        f"With phone: {s['with_phone']}\n"
+        f"CVs forwarded: {s['accepted']}\n"
+        f"Rejected uploads: {s['rejected']}\n"
+        f"Recruiter chats: {s['recruiters']}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+# ------------------------------------------------------------------- failures
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.exception("Handler error", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            lang = _lang_for(update, context)
+            await update.effective_message.reply_text(t(lang, "error"))
+        except Exception:  # never let the error handler raise
+            pass
